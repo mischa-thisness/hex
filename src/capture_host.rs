@@ -118,9 +118,11 @@ use own_windows::OwnWindowIds;
 #[cfg(target_os = "linux")]
 pub use own_windows::capsule_pill;
 use own_windows::{CapsulePill, OWN_WINDOWS, own_windows_of};
+#[cfg(test)]
+pub use own_windows::OverlayDisplay;
 pub use own_windows::{
-    OwnWindow, allow_own_window_in_capture, exclude_window, own_windows_recorded, pixels_per_point,
-    record_own_windows, set_capsule_pill,
+    OwnWindow, allow_own_window_in_capture, exclude_window, overlay_display_at,
+    own_windows_recorded, pixels_per_point, record_own_windows, set_capsule_pill,
 };
 #[cfg(test)]
 use own_windows::{on_pill, panel_origin};

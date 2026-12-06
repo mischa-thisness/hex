@@ -186,8 +186,8 @@ fn start_glow(ms: f32) -> f32 {
 pub(crate) struct InkState {
     source: Option<InkSource>,
     scene: Scene,
-    /// The target the overlay covers, in global points.
-    placed: Option<[f32; 4]>,
+    /// The target the overlay covers, in its target display's points.
+    placed: Option<(rune::DisplayTarget, [f32; 4])>,
     overlay: Option<OverlayHandle<InkState>>,
     shown: bool,
     /// The overlay takes the pointer to draw.
@@ -279,7 +279,12 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     });
-    let scale = crate::capture_host::pixels_per_point() as f32;
+    let frame = ink.target;
+    let display = crate::capture_host::overlay_display_at(
+        frame.x + frame.width * 0.5,
+        frame.y + frame.height * 0.5,
+    );
+    let scale = display.scale as f32;
     #[cfg(target_os = "linux")]
     let mut scene = Scene::at(&ink, source.now_ms(), tip).in_points(scale);
     #[cfg(not(target_os = "linux"))]
@@ -290,13 +295,13 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
     {
         scene.glow = 0.0;
     }
-    let frame = ink.target;
-    let rect = [
-        frame.x as f32 / scale,
-        frame.y as f32 / scale,
-        scene.size[0],
-        scene.size[1],
-    ];
+    let local = display.local_rect([frame.x, frame.y, frame.width, frame.height]);
+    let rect = [local[0], local[1], scene.size[0], scene.size[1]];
+    let target_display = display
+        .native_windows
+        .map_or(rune::DisplayTarget::Primary, |handle| {
+            rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(handle))
+        });
     let drawing = crate::capture_host::drawing();
     // The drawing surface's hit regions come from the view, so a change
     // must lay it out again even when no ink changed: without it, the
@@ -336,8 +341,11 @@ fn poll(s: &mut InkState, _now: f64, tx: &mut Tx) -> bool {
     if let Some(overlay) = &s.overlay {
         // Linux keeps the whole screen: Wayland says nothing of where the
         // recorded screen is.
-        if cfg!(not(target_os = "linux")) && s.placed != Some(rect) {
-            s.placed = Some(rect);
+        let placed = (target_display, rect);
+        if cfg!(not(target_os = "linux")) && s.placed.as_ref() != Some(&placed) {
+            #[cfg(target_os = "windows")]
+            overlay.set_display(placed.0.clone());
+            s.placed = Some(placed);
             overlay.set_placement(Some(rune::OverlayPlacement::Rect {
                 x: rect[0],
                 y: rect[1],
@@ -918,5 +926,42 @@ pub(crate) mod tests {
             Scene::at(&ink, 0, Some([300.0, 250.0])).tip,
             Some([200.0, 200.0])
         );
+    }
+
+    #[test]
+    fn secondary_mixed_dpi_display_places_and_scales_ink_in_its_own_points() {
+        // Secondary 2560x1600 @ 125% display left of a 100% primary display.
+        let secondary = crate::capture_host::OverlayDisplay {
+            native_windows: Some(42),
+            origin: [-2560.0, 548.0],
+            scale: 1.25,
+        };
+        let target = TargetFrame {
+            x: -2560.0,
+            y: 588.0,
+            width: 2560.0,
+            height: 1560.0,
+            scale: 1.25,
+        };
+        assert_eq!(
+            secondary.local_rect([target.x, target.y, target.width, target.height]),
+            [0.0, 32.0, 2048.0, 1248.0]
+        );
+        // A pointer at the center of that target maps to the exact logical center.
+        let ink = InkSnapshot {
+            target,
+            strokes: vec![stroke(&[[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]], 0, 10, false)],
+            live: None,
+            laser: None,
+            glow: false,
+        };
+        let scene = Scene::at(&ink, 20, Some([-1280.0, 1368.0])).in_points(secondary.scale as f32);
+        assert_eq!(scene.size, [2048.0, 1248.0]);
+        assert_eq!(scene.tip, Some([1024.0, 624.0]));
+        let points = &scene.ink[0].0;
+        let first = points.first().unwrap().0;
+        let last = points.last().unwrap().0;
+        assert!((first[0] - 0.0).abs() < 1.0 && (first[1] - 0.0).abs() < 1.0);
+        assert!((last[0] - 2048.0).abs() < 1.0 && (last[1] - 1248.0).abs() < 1.0);
     }
 }

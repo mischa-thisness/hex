@@ -87,9 +87,21 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn from_target(target: &scrawl_capture::model::TargetInfo) -> Option<Self> {
+        Self::from_target_at_scale(target, crate::capture_host::pixels_per_point())
+    }
+
+    fn from_target_at_scale(
+        target: &scrawl_capture::model::TargetInfo,
+        scale: f64,
+    ) -> Option<Self> {
         let f = target.frame;
-        let scale = crate::capture_host::pixels_per_point();
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         let frame = [f.x, f.y, f.width, f.height].map(|v| (v / scale) as f32);
         Some(Self {
             id: target.window_id?,
@@ -264,9 +276,12 @@ impl Default for Scene {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Aim {
     pub(crate) mode: Mode,
-    /// The display, in global points.
+    /// The display, in its own logical points (`engine_units / scale`).
     pub(crate) display: [f32; 4],
-    /// Front to back, in global points; `None` while they load.
+    /// Engine units per logical point on `display` (the monitor's DPI scale on
+    /// Windows; `1.0` elsewhere).
+    pub(crate) scale: f64,
+    /// Front to back, in `display`'s logical points; `None` while they load.
     pub(crate) windows: Option<Vec<Window>>,
     /// The pointer and a drag's start, in the display's points.
     pub(crate) pointer: Option<[f32; 2]>,
@@ -317,7 +332,7 @@ impl Aim {
             }
             Mode::Screen | Mode::Iphone => Some(CaptureTarget::Display { at }),
         };
-        target.map(in_engine_units)
+        target.map(|t| in_engine_units(t, self.scale))
     }
 
     /// What the capture shortcut records: what a click would, else (an
@@ -325,9 +340,12 @@ impl Aim {
     pub(crate) fn shortcut(&self) -> Option<CaptureTarget> {
         self.target().or_else(|| {
             (self.mode == Mode::Area).then(|| {
-                in_engine_units(CaptureTarget::Display {
-                    at: self.global(self.pointer.unwrap_or([0.0, 0.0])),
-                })
+                in_engine_units(
+                    CaptureTarget::Display {
+                        at: self.global(self.pointer.unwrap_or([0.0, 0.0])),
+                    },
+                    self.scale,
+                )
             })
         })
     }
@@ -594,9 +612,12 @@ impl PickerState {
         {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             shared.shortcut = aim.shortcut();
-            shared.display = Some(in_engine_units(CaptureTarget::Display {
-                at: aim.global([aim.display[2] * 0.5, aim.display[3] * 0.5]),
-            }));
+            shared.display = Some(in_engine_units(
+                CaptureTarget::Display {
+                    at: aim.global([aim.display[2] * 0.5, aim.display[3] * 0.5]),
+                },
+                aim.scale,
+            ));
             if self.unified.as_ref().is_some_and(|b| !b.over) && aim.windows.is_some() {
                 shared.annotate = match aim.hovered() {
                     Some(w) => unified::AnnotateAim::Window(w.id),
@@ -739,8 +760,16 @@ impl PickerState {
     /// pose lands on it now and fades in next poll. True when it moved, so
     /// the poll commits that pose.
     fn place(&mut self, mode: Mode, tx: &mut Tx) -> bool {
-        pointer_display().is_some_and(|(id, display, pointer)| {
-            self.place_on_display(Some(id), mode, display, pointer, tx)
+        pointer_display().is_some_and(|picked| {
+            self.place_on_display(
+                Some(picked.id),
+                picked.native_windows,
+                mode,
+                picked.frame,
+                picked.pointer,
+                picked.scale,
+                tx,
+            )
         })
     }
 
@@ -754,28 +783,39 @@ impl PickerState {
         pointer: [f32; 2],
         tx: &mut Tx,
     ) -> bool {
-        self.place_on_display(None, mode, display, pointer, tx)
+        self.place_on_display(None, None, mode, display, pointer, 1.0, tx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn place_on_display(
         &mut self,
         display_id: Option<u32>,
+        native_windows: Option<isize>,
         mode: Mode,
         display: [f32; 4],
         pointer: [f32; 2],
+        scale: f64,
         tx: &mut Tx,
     ) -> bool {
-        let fresh = self.aim.as_ref().is_none_or(|aim| aim.display != display);
+        let fresh = self
+            .aim
+            .as_ref()
+            .is_none_or(|aim| aim.display != display || aim.scale != scale);
         if !fresh {
             return false;
         }
-        let windows = self.aim.take().and_then(|aim| aim.windows);
+        let windows = self
+            .aim
+            .take()
+            .filter(|aim| aim.scale == scale)
+            .and_then(|aim| aim.windows);
         let pointer = [pointer[0] - display[0], pointer[1] - display[1]];
         self.rest = pointer;
         self.badge = Badge::empty(pointer);
         self.aim = Some(Aim {
             mode,
             display,
+            scale,
             windows,
             pointer: Some(pointer),
             drag: None,
@@ -787,7 +827,19 @@ impl PickerState {
             self.load_windows();
         }
         if let Some(overlay) = &self.overlay {
-            overlay.set_placement(Some(placement(display)));
+            if let Some(handle) = native_windows {
+                overlay.set_display(rune::DisplayTarget::Native(rune::NativeDisplayId::Windows(
+                    handle,
+                )));
+                overlay.set_placement(Some(rune::OverlayPlacement::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: display[2],
+                    height: display[3],
+                }));
+            } else {
+                overlay.set_placement(Some(placement(display)));
+            }
             overlay.resize((display[2], display[3]));
         }
         // On another display it starts over: hidden there now, fading in
@@ -812,6 +864,7 @@ impl PickerState {
     fn load_windows(&mut self) {
         self.loads += 1;
         let load = self.loads;
+        let scale = self.aim.as_ref().map_or(1.0, |aim| aim.scale);
         let Some(overlay) = self.overlay.clone() else {
             return;
         };
@@ -820,7 +873,7 @@ impl PickerState {
             .spawn(move || {
                 let windows: Vec<Window> = scrawl_capture::capture::list_selectable_windows()
                     .iter()
-                    .filter_map(Window::from_target)
+                    .filter_map(|target| Window::from_target_at_scale(target, scale))
                     .collect();
                 overlay.update(move |s, tx| {
                     if s.loads != load {
@@ -943,24 +996,37 @@ impl PickerState {
     }
 }
 
-/// The global frame of the display under the pointer, and the pointer, in
-/// the overlay's points.
-fn pointer_display() -> Option<(u32, [f32; 4], [f32; 2])> {
+struct PointerDisplay {
+    id: u32,
+    native_windows: Option<isize>,
+    frame: [f32; 4],
+    pointer: [f32; 2],
+    scale: f64,
+}
+
+/// The frame of the display under the pointer, and the pointer, in that
+/// display's logical points.
+fn pointer_display() -> Option<PointerDisplay> {
     use scrawl_capture::screens;
     let pointer = screens::pointer()?;
     let displays = screens::displays();
     let display = &displays[screens::index_at(&displays, pointer)?];
-    let scale = crate::capture_host::pixels_per_point();
-    Some((
-        display.id,
-        display.frame.map(|v| (v / scale) as f32),
-        pointer.map(|v| (v / scale) as f32),
-    ))
+    let overlay = crate::capture_host::overlay_display_at(
+        display.frame[0] + display.frame[2] * 0.5,
+        display.frame[1] + display.frame[3] * 0.5,
+    );
+    let scale = overlay.scale;
+    Some(PointerDisplay {
+        id: display.id,
+        native_windows: overlay.native_windows,
+        frame: display.frame.map(|v| (v / scale) as f32),
+        pointer: pointer.map(|v| (v / scale) as f32),
+        scale,
+    })
 }
 
-/// `target`, picked in the overlay's points, in the engine's units.
-fn in_engine_units(target: CaptureTarget) -> CaptureTarget {
-    let scale = crate::capture_host::pixels_per_point();
+/// `target`, picked in the overlay's points at `scale`, in the engine's units.
+fn in_engine_units(target: CaptureTarget, scale: f64) -> CaptureTarget {
     match target {
         CaptureTarget::Display { at } => CaptureTarget::Display {
             at: at.map(|v| v * scale),
@@ -1261,6 +1327,7 @@ pub(crate) mod tests {
         Aim {
             mode,
             display: [0.0, 0.0, 960.0, 600.0],
+            scale: 1.0,
             windows: Some(windows()),
             pointer: Some(pointer),
             drag: None,
@@ -1440,5 +1507,27 @@ pub(crate) mod tests {
         }]);
         let scene = Scene::at(&aim, [0.0, 0.0]);
         assert_eq!(scene.target, [0.0, 50.0, 200.0, 300.0]);
+    }
+
+    #[test]
+    fn area_pick_on_mixed_dpi_secondary_display_returns_physical_engine_units() {
+        // Secondary 2560x1600 @ 125% display at physical (-2560, 548).
+        let scale = 1.25;
+        let display = [-2560.0, 548.0, 2560.0, 1600.0].map(|v| (v / scale) as f32);
+        let aim = Aim {
+            mode: Mode::Area,
+            display,
+            scale,
+            windows: Some(Vec::new()),
+            drag: Some([100.0, 200.0]),
+            pointer: Some([500.0, 600.0]),
+        };
+        let Some(CaptureTarget::Area { rect }) = aim.target() else {
+            panic!("expected an area target");
+        };
+        assert!((rect[0] - -2435.0).abs() < 0.01, "x={}", rect[0]);
+        assert!((rect[1] - 798.0).abs() < 0.01, "y={}", rect[1]);
+        assert!((rect[2] - 500.0).abs() < 0.01, "w={}", rect[2]);
+        assert!((rect[3] - 500.0).abs() < 0.01, "h={}", rect[3]);
     }
 }

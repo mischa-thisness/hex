@@ -164,6 +164,69 @@ pub fn pixels_per_point() -> f64 {
     1.0
 }
 
+/// Target display geometry for a capture overlay covering an engine-unit rect.
+///
+/// On Windows, `scrawl-capture` frames, windows, and pointer coordinates are
+/// virtual-screen physical pixels, while Rune renders each overlay at its own
+/// monitor's DPI scale. Targeting the monitor's `HMONITOR` (`native_windows`)
+/// and dividing offsets and sizes by that monitor's `scale` keeps overlays
+/// aligned across mixed-DPI displays. Elsewhere engine units are unified global
+/// points (`origin = [0.0, 0.0]`, `scale = 1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayDisplay {
+    pub native_windows: Option<isize>,
+    pub origin: [f64; 2],
+    pub scale: f64,
+}
+
+impl OverlayDisplay {
+    pub const GLOBAL: Self = Self {
+        native_windows: None,
+        origin: [0.0, 0.0],
+        scale: 1.0,
+    };
+
+    /// Converts an engine-unit rect `[x, y, w, h]` into logical points relative
+    /// to this display's top-left corner.
+    pub fn local_rect(self, rect: [f64; 4]) -> [f32; 4] {
+        let scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        [
+            ((rect[0] - self.origin[0]) / scale) as f32,
+            ((rect[1] - self.origin[1]) / scale) as f32,
+            (rect[2].max(1.0) / scale) as f32,
+            (rect[3].max(1.0) / scale) as f32,
+        ]
+    }
+}
+
+/// The overlay display geometry holding engine-unit point `(x, y)`.
+pub fn overlay_display_at(x: f64, y: f64) -> OverlayDisplay {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(monitor) =
+            scrawl_capture::win::monitor_at(x, y).or_else(scrawl_capture::win::primary_monitor)
+        {
+            let scale = if monitor.scale.is_finite() && monitor.scale > 0.0 {
+                monitor.scale
+            } else {
+                1.0
+            };
+            return OverlayDisplay {
+                native_windows: Some(monitor.handle),
+                origin: [monitor.rect[0], monitor.rect[1]],
+                scale,
+            };
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (x, y);
+    OverlayDisplay::GLOBAL
+}
+
 /// Whether a click lands on the capsule's pill, which takes it, rather than
 /// the app beneath. Queries window placement outside [`super::LiveInput`]'s
 /// mutex at most every 250 ms and uses the panel's own monitor DPI scale.
