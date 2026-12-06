@@ -732,7 +732,7 @@ fn show_is_skipped_while_backing_off_and_allowed_after() {
     first_frame.start(start, 0);
     let failed_at = start + FIRST_FRAME;
     first_frame.poll(failed_at, 0, None, None);
-    assert!(!first_frame.start(failed_at + Duration::from_secs(30), 0));
+    assert!(!first_frame.start(failed_at + HUD_BACKOFF / 2, 0));
     assert!(!first_frame.start(failed_at + HUD_BACKOFF - Duration::from_millis(1), 0));
     assert!(
         first_frame.start(failed_at + HUD_BACKOFF, 0),
@@ -741,13 +741,14 @@ fn show_is_skipped_while_backing_off_and_allowed_after() {
     assert!(!first_frame.backing_off(failed_at + HUD_BACKOFF));
 }
 
-/// Each further failed attempt doubles the wait, up to half an hour.
+/// Each further failed attempt doubles the wait, staying within Rune's
+/// 5-minute (`PARKED`) GPU park timeout.
 #[test]
-fn consecutive_failures_double_up_to_thirty_minutes() {
+fn consecutive_failures_double_within_parked_gpu_window() {
     let mut at = Instant::now();
     let mut first_frame = FirstFrame::default();
     let mut cooldowns = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..6 {
         assert!(
             first_frame.start(at, 0),
             "the cooldown ended before this start"
@@ -764,14 +765,15 @@ fn consecutive_failures_double_up_to_thirty_minutes() {
         cooldowns,
         [
             HUD_BACKOFF,
+            Duration::from_secs(60),
             Duration::from_secs(2 * 60),
-            Duration::from_secs(4 * 60),
-            Duration::from_secs(8 * 60),
-            Duration::from_secs(16 * 60),
+            HUD_BACKOFF_MAX,
             HUD_BACKOFF_MAX,
             HUD_BACKOFF_MAX,
         ]
     );
+    // Stay strictly below Rune's 5-minute (`PARKED = 300 s`) GPU park timeout.
+    assert!(HUD_BACKOFF_MAX < Duration::from_secs(5 * 60));
 }
 
 /// A show that presents proves the HUD works: the backoff ends, and the next
@@ -1384,7 +1386,19 @@ fn dismiss_clears_animating_and_hidden_hud_never_requests_frames() {
     assert!(!wants_frame(true, false));
 }
 
-struct ResetClassicLab;
+static CLASSIC_LAB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ResetClassicLab(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl ResetClassicLab {
+    fn lock() -> Self {
+        let guard = CLASSIC_LAB_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::labs::apply(&crate::app_settings::LabsSettings::default());
+        Self(guard)
+    }
+}
 
 impl Drop for ResetClassicLab {
     fn drop(&mut self) {
@@ -1395,8 +1409,7 @@ impl Drop for ResetClassicLab {
 
 #[test]
 fn classic_indicator_lab_gates_plate_height_and_hover_lock_cleanly() {
-    let _reset = ResetClassicLab;
-    crate::labs::apply(&crate::app_settings::LabsSettings::default());
+    let _reset = ResetClassicLab::lock();
     assert!(!crate::labs::classic_indicator());
     assert_eq!(plate_height(), dot_scope::PLATE_HEIGHT);
 
@@ -1452,6 +1465,13 @@ fn classic_indicator_renders_red_bar_white_beam_and_blue_violet_orb_on_gpu() {
         .unwrap();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let painter = Painter::new(&device, format);
+        // `Painter::new` compiles only the currently active indicator pipeline
+        // up front so cold GPU warm-up does not pay twice for the unused shader.
+        let (dot_ready, classic_ready) = painter.compiled_pipelines();
+        assert_ne!(
+            dot_ready, classic_ready,
+            "Painter::new should compile exactly one indicator pipeline eagerly"
+        );
         let scale = 2.0_f32;
         let size = (
             (CAPTURE_DOT_WINDOW.0 * scale) as u32,
@@ -1544,6 +1564,10 @@ fn classic_indicator_renders_red_bar_white_beam_and_blue_violet_orb_on_gpu() {
                     queue.write_buffer(buffer, 0, data)
                 });
                 painter.draw_classic(&mut encoder, &view, &uniforms);
+                assert!(
+                    painter.compiled_pipelines().1,
+                    "classic pipeline is compiled on first classic draw"
+                );
                 encoder.copy_texture_to_buffer(
                     texture.as_image_copy(),
                     wgpu::TexelCopyBufferInfo {
@@ -1639,4 +1663,68 @@ fn classic_indicator_renders_red_bar_white_beam_and_blue_violet_orb_on_gpu() {
 
     // 4: Notch island -> solid black at top of notch (`a == 255`, `rgb == 0`).
     assert_eq!(imm[4][4], [0, 0, 0, 255], "notch island top is solid black");
+}
+
+#[test]
+fn dot_scope_painter_skips_classic_pipeline_on_gpu() {
+    let _reset = ResetClassicLab::lock();
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Some(adapter) = block_on(instance.request_adapter(&Default::default())).ok() else {
+        eprintln!("skipping dot scope GPU test: no GPU adapter");
+        return;
+    };
+    let features = adapter.features() & Painter::FEATURES;
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: features,
+        required_limits: wgpu::Limits {
+            max_immediate_size: if features.is_empty() {
+                0
+            } else {
+                adapter.limits().max_immediate_size
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let painter = Painter::new(&device, format);
+    assert_eq!(
+        painter.compiled_pipelines(),
+        (true, false),
+        "Dot scope mode must not eagerly compile classic_indicator_fragment"
+    );
+    let size = (200_u32, 64_u32);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let start = Instant::now();
+    let mut hud = hud(true);
+    hud.handle(HudEvent::Started);
+    let frame = hud.model.step(start + Duration::from_millis(100), 0.1, false);
+    let uniforms = painter.write(&frame, Layout::default(), Target::whole(size, 1.0), |b, d| {
+        queue.write_buffer(b, 0, d)
+    });
+    painter.draw(&mut encoder, &view, &uniforms);
+    queue.submit([encoder.finish()]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(
+        painter.compiled_pipelines(),
+        (true, false),
+        "Drawing Dot scope keeps classic_indicator_fragment uncompiled"
+    );
 }

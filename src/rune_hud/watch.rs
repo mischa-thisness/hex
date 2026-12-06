@@ -94,23 +94,30 @@ pub(super) struct FirstFrameCheck {
 }
 
 /// How long a started HUD has to present its first frame.
+/// Cold DX12 device creation + shader compilation on Windows after Rune's
+/// 5-minute parked GPU timeout can exceed 1.5 s (especially on FXC or under
+/// GPU wake); 3.5 s covers cold starts while still recovering quickly from a
+/// genuinely wedged surface.
 #[cfg(any(target_os = "windows", test))]
-pub(super) const FIRST_FRAME: Duration = Duration::from_millis(1500);
+pub(super) const FIRST_FRAME: Duration = Duration::from_millis(3500);
 
 /// How long a failed HUD show waits before the HUD is shown again.
 #[cfg(any(target_os = "windows", test))]
-pub(super) const HUD_BACKOFF: Duration = Duration::from_secs(60);
+pub(super) const HUD_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The longest a failed HUD show waits, however many fail in a row.
+/// Kept strictly below Rune's 5-minute (`PARKED = 300 s`) GPU park timeout so
+/// a transient cold-start timeout always retries while the finished GPU device
+/// is still parked instead of spiraling into repeated cold-start lockouts.
 #[cfg(any(target_os = "windows", test))]
-pub(super) const HUD_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+pub(super) const HUD_BACKOFF_MAX: Duration = Duration::from_secs(4 * 60);
 
-/// The backoff after `failures` consecutive frame-less attempts: one minute,
-/// doubling, up to [`HUD_BACKOFF_MAX`].
+/// The backoff after `failures` consecutive frame-less attempts: 30 seconds,
+/// doubling (`30 s -> 60 s -> 120 s -> 240 s`), up to [`HUD_BACKOFF_MAX`].
 #[cfg(any(target_os = "windows", test))]
 pub(super) fn backoff_after(failures: u32) -> Duration {
     HUD_BACKOFF
-        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .saturating_mul(1 << failures.saturating_sub(1).min(4))
         .min(HUD_BACKOFF_MAX)
 }
 
