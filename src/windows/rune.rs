@@ -238,12 +238,14 @@ pub fn open(event_path: PathBuf, shutdown: &'static AtomicBool, start_hidden: bo
         });
     let window = app.handle();
     // Adding the tray icon waits for Explorer, so it runs on its own thread
-    // while the overlays install.
+    // while the overlays install. Retry transient Shell_NotifyIconW timeouts
+    // (for example, ERROR_TIMEOUT / 1460 while Explorer initializes or inspects
+    // the executable) so closing the window never silently quits Hex.
     let adding_tray = {
         let window = window.clone();
         std::thread::Builder::new()
             .name("hex-tray-setup".into())
-            .spawn(move || create_tray(window))
+            .spawn(move || create_tray_with_retry(window))
     };
     let hud = crate::rune_hud::install(&mut app);
     crate::rune_ui::live_text::install(&mut app, crate::rune_hud::live_text_place);
@@ -258,7 +260,7 @@ pub fn open(event_path: PathBuf, shutdown: &'static AtomicBool, start_hidden: bo
         Ok(thread) => thread
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(_) => create_tray(window.clone()),
+        Err(_) => create_tray_with_retry(window.clone()),
     };
     let tray = match added_tray {
         Ok(tray) => {
@@ -976,6 +978,74 @@ fn taskbar_is_light() -> bool {
         .is_ok_and(|light| light != 0)
 }
 
+/// Backoff delays between transient `Shell_NotifyIconW` retry attempts.
+/// Spans 15 s after the initial 7 s RPC timeout so Explorer can finish shell
+/// initialization or image inspection without dropping Hex out of tray mode.
+const TRAY_SETUP_RETRY_BACKOFFS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(4),
+    Duration::from_secs(5),
+];
+
+/// Whether a tray-setup error looks like a transient Explorer / shell timeout
+/// worth retrying (e.g., `ERROR_TIMEOUT` = 1460, `ERROR_SUCCESS` = 0 during
+/// shell startup, or `E_FAIL` = 0x80004005 / 2147500037 before `Shell_TrayWnd`
+/// is ready).
+fn is_transient_tray_error(error: &str) -> bool {
+    error.contains("Shell_NotifyIconW failed")
+        && (error.contains("Win32 error 1460")
+            || error.contains("Win32 error 0")
+            || error.contains("Win32 error 2147500037"))
+}
+
+fn retry_tray_setup<T, E: std::fmt::Display>(
+    backoffs: &[Duration],
+    mut attempt: impl FnMut() -> std::result::Result<T, E>,
+    mut sleep: impl FnMut(Duration),
+) -> std::result::Result<T, E> {
+    let mut index = 0;
+    loop {
+        match attempt() {
+            Ok(value) => {
+                if index > 0 {
+                    tracing::info!(
+                        attempt = index + 1,
+                        "Windows system tray registered after retry"
+                    );
+                }
+                return Ok(value);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let Some(&delay) = backoffs.get(index) else {
+                    return Err(error);
+                };
+                if !is_transient_tray_error(&message) {
+                    return Err(error);
+                }
+                index += 1;
+                tracing::info!(
+                    attempt = index,
+                    delay_ms = delay.as_millis() as u64,
+                    %error,
+                    "Windows system tray timed out; retrying"
+                );
+                sleep(delay);
+            }
+        }
+    }
+}
+
+fn create_tray_with_retry(window: rune::AppHandle<Ui>) -> Result<rune::Tray> {
+    retry_tray_setup(
+        &TRAY_SETUP_RETRY_BACKOFFS,
+        || create_tray(window.clone()),
+        std::thread::sleep,
+    )
+}
+
 fn create_tray(window: rune::AppHandle<Ui>) -> Result<rune::Tray> {
     let icon = rune::TrayIcon::rgba(
         tray_icon::SIZE,
@@ -1056,4 +1126,81 @@ fn create_tray(window: rune::AppHandle<Ui>) -> Result<rune::Tray> {
         _ => {}
     })?;
     Ok(tray)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_retry_succeeds_immediately_without_sleeping() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = retry_tray_setup(
+            &TRAY_SETUP_RETRY_BACKOFFS,
+            || {
+                attempts += 1;
+                Ok::<_, &str>("tray")
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(result, Ok("tray"));
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn tray_retry_recovers_after_transient_error_timeout() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = retry_tray_setup(
+            &TRAY_SETUP_RETRY_BACKOFFS,
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err("Shell_NotifyIconW failed: Win32 error 1460")
+                } else {
+                    Ok("tray")
+                }
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(result, Ok("tray"));
+        assert_eq!(attempts, 3);
+        assert_eq!(sleeps, &TRAY_SETUP_RETRY_BACKOFFS[..2]);
+    }
+
+    #[test]
+    fn tray_retry_returns_error_when_retries_exhausted() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = retry_tray_setup(
+            &TRAY_SETUP_RETRY_BACKOFFS,
+            || {
+                attempts += 1;
+                Err::<(), _>("Shell_NotifyIconW failed: Win32 error 1460")
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(result, Err("Shell_NotifyIconW failed: Win32 error 1460"));
+        assert_eq!(attempts, TRAY_SETUP_RETRY_BACKOFFS.len() + 1);
+        assert_eq!(sleeps, TRAY_SETUP_RETRY_BACKOFFS);
+    }
+
+    #[test]
+    fn tray_retry_does_not_retry_non_transient_errors() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let result = retry_tray_setup(
+            &TRAY_SETUP_RETRY_BACKOFFS,
+            || {
+                attempts += 1;
+                Err::<(), _>("RegisterClassW failed: Win32 error 87")
+            },
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(result, Err("RegisterClassW failed: Win32 error 87"));
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
 }
