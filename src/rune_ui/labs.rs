@@ -846,6 +846,7 @@ fn rows(ui: &Ui) -> Vec<Row> {
     if caps.os != super::platform::Os::Macos {
         rows.push(row(Feature::SkipPauses, Some(&TIMER)));
     }
+    rows.push(row(Feature::SinglePassDictation, Some(&TIMER)));
     rows.push(row(Feature::UnloadIdle, Some(&TIMER)));
     rows.push(row(Feature::SpokenFormatting, None));
     rows.push(row(Feature::SpokenSymbols, None));

@@ -40,21 +40,91 @@ fn lower_start(previous: &str, next: &str, terms: &[String]) -> String {
     out
 }
 
-/// Removes a sentence-ending period the decoder put after a word that dangles
-/// mid-clause, unless the next chunk plainly opens a new sentence.
+/// Removes a sentence-ending period the decoder put at a chunk seam when the
+/// clause clearly continues:
+/// - `next` opens with a lowercase ASCII word after a non-abbreviation prose
+///   word (e.g., `"enriching."` + `"our understanding"`),
+/// - `previous` ends with a clause-final hesitation filler (`", um."`) and
+///   `next` does not open a new sentence,
+/// - `previous` ends with a word that cannot close a declarative English clause
+///   (`ALWAYS_DANGLING_WORDS`) unless `next` opens a spoken self-interruption,
+/// - `previous` ends with a dangling clause word (`DANGLING_WORDS`) and `next`
+///   does not open a new sentence.
 fn strip_dangling_period(previous: &mut String, next: &str) {
     let trimmed = previous.trim_end();
     if !trimmed.ends_with('.') || trimmed.ends_with("..") {
         return;
     }
-    let word = trailing_word(&trimmed[..trimmed.len() - 1]).to_lowercase();
+    let before_dot = &trimmed[..trimmed.len() - 1];
+    let raw_word = trailing_word(before_dot);
+    if raw_word.is_empty() {
+        return;
+    }
+    let word = raw_word.to_lowercase().replace('\u{2019}', "'");
+    if is_clause_final_filler(&word)
+        && before_dot[..before_dot.len() - raw_word.len()]
+            .trim_end()
+            .ends_with(',')
+        && !opens_sentence(next)
+    {
+        let keep = before_dot[..before_dot.len() - raw_word.len()]
+            .trim_end()
+            .trim_end_matches(',')
+            .trim_end()
+            .len();
+        previous.truncate(keep);
+        return;
+    }
+    let keep_dot = || {
+        // Dotted abbreviations ("e.g.", "U.S."), single-letter initials, and
+        // standard abbreviations ("etc.", "Mr.") never lose their period.
+        let word_start = before_dot.len() - raw_word.len();
+        word_start > 0 && before_dot.as_bytes()[word_start - 1] == b'.'
+            || (word.len() == 1 && word != "a")
+            || ABBREVIATIONS.binary_search(&word.as_str()).is_ok()
+    };
+    if starts_lowercase_continuation(next) && !keep_dot() {
+        truncate_period(previous, trimmed.len());
+        return;
+    }
+    if ALWAYS_DANGLING_WORDS.binary_search(&word.as_str()).is_ok() && !opens_restart(next) {
+        truncate_period(previous, trimmed.len());
+        return;
+    }
     if !dangles(&word) || opens_sentence(next) {
         return;
     }
-    let keep = trimmed.len() - 1;
-    previous.truncate(keep);
+    truncate_period(previous, trimmed.len());
+}
+
+fn truncate_period(previous: &mut String, trimmed_len: usize) {
+    previous.truncate(trimmed_len - 1);
     let keep = previous.trim_end().len();
     previous.truncate(keep);
+}
+
+fn is_clause_final_filler(word: &str) -> bool {
+    matches!(word, "er" | "erm" | "hmm" | "uh" | "uhh" | "um" | "umm")
+}
+
+/// Whether `next` opens directly with a lowercase ASCII continuation word
+/// (excluding standalone `"i"` / `"i'm"` contractions), which signals the
+/// chunk decoder heard mid-sentence continuation prosody across the pause.
+fn starts_lowercase_continuation(next: &str) -> bool {
+    let trimmed = next.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    let word = leading_word(trimmed).replace('\u{2019}', "'");
+    !matches!(word.as_str(), "i" | "i'm" | "i'll" | "i've" | "i'd")
+}
+
+fn opens_restart(next: &str) -> bool {
+    let word = first_word(next).to_lowercase().replace('\u{2019}', "'");
+    RESTART_OPENERS.binary_search(&word.as_str()).is_ok()
 }
 
 /// Whether a chunk ends with a question mark (after any closing quote or
@@ -75,15 +145,20 @@ const CLOSERS: &[char] = &[
     '\u{300f}', '\u{300b}', '\u{2014}',
 ];
 
-/// The last run of letters before a chunk's final period.
+/// The last word before a chunk's final period, keeping internal apostrophes
+/// so contractions such as `"we've"` stay whole while quotes (`"do."`) stop
+/// at the closing quote and yield `""`.
 fn trailing_word(text: &str) -> &str {
+    if !text.chars().next_back().is_some_and(char::is_alphabetic) {
+        return "";
+    }
     let end = text.len();
     let start = text[..end]
-        .rfind(|c: char| !c.is_alphabetic())
+        .rfind(|c: char| !(c.is_alphabetic() || c == '\'' || c == '\u{2019}'))
         .map_or(0, |index| {
             index + text[index..].chars().next().map_or(1, char::len_utf8)
         });
-    &text[start..end]
+    text[start..end].trim_start_matches(['\'', '\u{2019}'])
 }
 
 /// Whether a word followed by a period is far more likely to be a clause cut
@@ -239,13 +314,39 @@ const PROPER_NOUNS: &[&str] = &[
     "wednesday",
 ];
 
+/// Abbreviations whose period is part of the word, never a chunk-seam period.
+const ABBREVIATIONS: &[&str] = &[
+    "approx", "apr", "aug", "corp", "dec", "dept", "dr", "etc", "feb", "fig", "inc", "jan", "jr",
+    "jul", "jun", "ltd", "mar", "mr", "mrs", "ms", "no", "nov", "oct", "prof", "sep", "sept", "sr",
+    "st", "vol", "vs",
+];
+
+/// Grammatical function words that cannot close a declarative English clause
+/// even when the next pause chunk starts with `"This"`, `"It"`, `"They"`, or
+/// `"I"` (still left alone before a spoken self-interruption such as `"Well"`).
+const ALWAYS_DANGLING_WORDS: &[&str] = &[
+    "a", "against", "although", "among", "an", "any", "because", "between", "despite", "during",
+    "each", "every", "for", "from", "gonna", "gotta", "his", "into", "its", "my", "nor", "of",
+    "onto", "our", "since", "than", "the", "their", "though", "toward", "towards", "unless",
+    "until", "via", "wanna", "whereas", "whether", "within", "without", "your",
+];
+
+/// Spoken self-interruption starters where even an always-dangling word before
+/// the period marks an abandoned thought rather than a split clause.
+const RESTART_OPENERS: &[&str] = &[
+    "actually", "alright", "anyway", "but", "hey", "hi", "how", "if", "let's", "like", "no", "oh",
+    "ok", "okay", "so", "sorry", "wait", "well", "what", "when", "where", "who", "why", "yeah",
+    "yes",
+];
+
 /// Words that dangle at a clause boundary far more often than they end a
-/// sentence: articles, prepositions, subordinators, auxiliaries, transitive
-/// verbs, and pre-verbal adverbs.
+/// sentence: articles, prepositions, subordinators, auxiliaries, contractions,
+/// transitive verbs, gerunds, and pre-verbal adverbs.
 const DANGLING_WORDS: &[&str] = &[
     "a",
     "about",
     "actually",
+    "adding",
     "against",
     "almost",
     "although",
@@ -263,45 +364,66 @@ const DANGLING_WORDS: &[&str] = &[
     "been",
     "being",
     "between",
+    "bring",
+    "building",
     "but",
     "by",
     "can",
     "certainly",
+    "checking",
     "cleanly",
     "clearly",
     "completely",
+    "containing",
     "could",
+    "creating",
     "definitely",
     "did",
     "directly",
     "do",
     "does",
+    "doing",
     "during",
     "easily",
+    "enriching",
     "especially",
     "every",
     "exactly",
+    "fill",
+    "find",
+    "finding",
+    "fixing",
     "for",
     "from",
     "fully",
     "generally",
     "get",
+    "getting",
+    "give",
+    "giving",
+    "gonna",
     "got",
+    "gotta",
     "had",
     "has",
     "have",
+    "having",
     "her",
     "his",
     "however",
+    "i've",
     "if",
     "in",
+    "including",
     "into",
     "is",
     "its",
     "keep",
     "let",
     "literally",
+    "looking",
     "make",
+    "making",
     "may",
     "might",
     "mostly",
@@ -318,22 +440,36 @@ const DANGLING_WORDS: &[&str] = &[
     "our",
     "particularly",
     "partly",
+    "presenting",
     "probably",
     "properly",
     "put",
+    "putting",
     "quickly",
     "rarely",
+    "reading",
     "really",
+    "removing",
+    "requiring",
+    "running",
+    "send",
+    "sending",
+    "setting",
     "shall",
     "should",
+    "show",
     "simply",
     "since",
     "some",
     "store",
     "surely",
+    "take",
+    "taking",
+    "tell",
     "than",
     "the",
     "their",
+    "they've",
     "though",
     "through",
     "to",
@@ -341,12 +477,18 @@ const DANGLING_WORDS: &[&str] = &[
     "towards",
     "truly",
     "try",
+    "trying",
     "unless",
     "until",
+    "updating",
     "use",
+    "using",
     "usually",
+    "value",
+    "wanna",
     "want",
     "was",
+    "we've",
     "were",
     "whether",
     "which",
@@ -355,6 +497,8 @@ const DANGLING_WORDS: &[&str] = &[
     "with",
     "without",
     "would",
+    "writing",
+    "you've",
 ];
 
 /// Words that open a new sentence, so a period before them is real.
@@ -433,7 +577,14 @@ mod tests {
 
     #[test]
     fn the_lookup_tables_are_sorted_and_unique() {
-        for table in [PROPER_NOUNS, DANGLING_WORDS, SENTENCE_OPENERS] {
+        for table in [
+            ABBREVIATIONS,
+            ALWAYS_DANGLING_WORDS,
+            PROPER_NOUNS,
+            DANGLING_WORDS,
+            RESTART_OPENERS,
+            SENTENCE_OPENERS,
+        ] {
             assert!(
                 table.windows(2).all(|pair| pair[0] < pair[1]),
                 "binary searched, so each table must be sorted and unique"
@@ -534,6 +685,46 @@ mod tests {
                 "send it to the team first.",
             ),
             ("ask about.", "my plan.", "ask about my plan."),
+            (
+                "we were waiting for.",
+                "This build to pass.",
+                "we were waiting for this build to pass.",
+            ),
+            (
+                "check whether.",
+                "It finishes cleanly.",
+                "check whether it finishes cleanly.",
+            ),
+            (
+                "we should update, um.",
+                "The parser rules.",
+                "we should update the parser rules.",
+            ),
+            (
+                "Do you feel like we've.",
+                "Fully expressed it.",
+                "Do you feel like we've fully expressed it.",
+            ),
+            (
+                "We're not gonna.",
+                "Follow up with them.",
+                "We're not gonna follow up with them.",
+            ),
+            (
+                "for all your help enriching.",
+                "our understanding of it.",
+                "for all your help enriching our understanding of it.",
+            ),
+            (
+                "Proposals for using.",
+                "Foundational models.",
+                "Proposals for using foundational models.",
+            ),
+            (
+                "Give.",
+                "Detailed technical proposals.",
+                "Give detailed technical proposals.",
+            ),
         ] {
             assert_eq!(join_at(previous, next), joined);
         }

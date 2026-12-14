@@ -428,6 +428,13 @@ pub fn skip_pauses() -> bool {
     feature_on(Feature::SkipPauses)
 }
 
+/// Non-streaming dictations skip background pause-chunking and transcribe the
+/// entire clip in one pass at release, preserving sentence continuity across
+/// mid-sentence pauses (every OS; read when each capture opens).
+pub fn single_pass_dictation() -> bool {
+    feature_on(Feature::SinglePassDictation)
+}
+
 /// A dictation saved to History keeps its 16 kHz audio, and History offers
 /// Transcribe again for it (read as each capture is handed to the engine;
 /// the History pane reads the saved setting).

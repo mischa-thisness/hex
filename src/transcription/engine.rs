@@ -660,9 +660,17 @@ impl TranscriptionEngine {
     }
 
     /// Opens a background pause-chunk encoder when a GGUF model is held (or
-    /// parked). Sends zero commands until a long dictation crosses a natural
-    /// pause, so short dictations take the single-clip path untouched.
+    /// parked), unless Labs › Single-pass dictation is enabled. Sends zero
+    /// commands until a long dictation crosses a natural pause, so short
+    /// dictations take the single-clip path untouched.
     pub fn begin_pause_chunks(&self) -> Option<PauseChunks> {
+        self.begin_pause_chunks_when(crate::labs::single_pass_dictation())
+    }
+
+    fn begin_pause_chunks_when(&self, single_pass: bool) -> Option<PauseChunks> {
+        if single_pass {
+            return None;
+        }
         let selection = self.held_selection()?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
         Some(PauseChunks::new(
@@ -2548,6 +2556,21 @@ mod tests {
             clip.iter().map(|s| s.to_bits()).collect::<Vec<_>>()
         );
         assert!(whole_clip(clip.clone(), true).len() < clip.len());
+    }
+
+    #[test]
+    fn single_pass_dictation_skips_pause_chunks() {
+        use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+
+        let (engine, _commands) = TranscriptionEngine::for_test_with_selection(
+            TranscriptionSelection {
+                model: TranscriptionModelId::CohereTranscribe2,
+                language: "en".into(),
+            },
+            false,
+        );
+        assert!(engine.begin_pause_chunks_when(false).is_some());
+        assert!(engine.begin_pause_chunks_when(true).is_none());
     }
 
     #[cfg(not(target_os = "macos"))]

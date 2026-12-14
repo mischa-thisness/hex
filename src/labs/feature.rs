@@ -285,6 +285,7 @@ define_features! {
     SidebarSearch => labs(sidebar_search), "sidebar-search", Dictation, Everyone, EVERY, 20261214;
     ToggleStopImmediately => labs(toggle_stop_immediately), "toggle-stop-immediately", Dictation, Everyone, MACOS, 20261214;
     MeetingExcludeDictation => labs(meeting_exclude_dictation), "meeting-exclude-dictation", Meetings, Everyone, MACOS, 20261214;
+    SinglePassDictation => labs(single_pass_dictation), "single-pass-dictation", Dictation, Everyone, EVERY, 20261214;
 }
 
 impl Feature {

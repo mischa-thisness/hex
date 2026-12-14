@@ -384,6 +384,9 @@ impl Feature {
             Self::ToggleStopImmediately => {
                 "In Toggle mode, the press that stops a dictation keeps the audio up to that press and starts transcribing at once, instead of listening a moment longer (up to 0.6 s while speech continues) for a last word. Text can appear sooner, but a press made while still speaking cuts off the end. Holding the shortcut under Tap or hold, Hold mode, the stop phrase, and meetings are unchanged (macOS)"
             }
+            Self::SinglePassDictation => {
+                "Skip background pause-chunking for non-streaming models (such as Cohere Transcribe 2, Whisper, or Unified English with Live text off) and transcribe the whole clip in one pass after you stop. Prevents stray mid-sentence periods and seam splits when you pause to think during long dictations, at slightly longer finish time after release. Off, dictations over five seconds pre-encode chunks at pauses as before"
+            }
         }
     }
 }

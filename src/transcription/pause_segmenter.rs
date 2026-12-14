@@ -142,6 +142,13 @@ pub struct PauseSegmenter {
     piece_start: usize,
     silent_frames: usize,
     heard_speech: bool,
+    /// Long silent pauses (`>= pause`) already elapsed inside the current piece,
+    /// excluded when checking `minimum_piece` and `long_piece` so thinking
+    /// silence never triggers premature cuts.
+    paused_samples: usize,
+    /// `paused_samples` saved across the last cut so `set_piece_start`
+    /// restoring an earlier piece start recovers it cleanly.
+    previous_paused_samples: usize,
 }
 
 impl PauseSegmenter {
@@ -172,7 +179,13 @@ impl PauseSegmenter {
     /// Aligns the current piece's start sample with an external chunker that
     /// deferred an early pause cut or cut at a ceiling.
     pub fn set_piece_start(&mut self, piece_start: usize) {
-        self.piece_start = piece_start.min(self.position);
+        let clamped = piece_start.min(self.position);
+        if clamped < self.piece_start {
+            self.paused_samples += self.previous_paused_samples;
+            self.previous_paused_samples = 0;
+            self.heard_speech = true;
+        }
+        self.piece_start = clamped;
     }
 
     pub fn with_thresholds(
@@ -210,26 +223,46 @@ impl PauseSegmenter {
 
     fn complete_frame(&mut self) -> Option<usize> {
         self.position += FRAME_SAMPLES;
+        let current_pause = self.silent_frames * FRAME_SAMPLES;
+        let active_piece =
+            (self.position - self.piece_start).saturating_sub(self.paused_samples + current_pause);
+        let pause = if active_piece >= samples(self.thresholds.long_piece) {
+            self.thresholds.long_piece_pause
+        } else {
+            self.thresholds.pause
+        };
         if self.speech.is_speech(&self.frame) {
+            if !self.heard_speech {
+                let leading = (self.position - FRAME_SAMPLES).saturating_sub(self.piece_start);
+                if leading >= samples(pause) {
+                    self.paused_samples += leading;
+                }
+            } else if current_pause >= samples(pause) {
+                self.paused_samples += current_pause;
+            }
             self.silent_frames = 0;
             self.heard_speech = true;
             return None;
         }
         self.silent_frames += 1;
-        let piece = self.position - self.piece_start;
-        let pause = if piece >= samples(self.thresholds.long_piece) {
+        let pause_samples = self.silent_frames * FRAME_SAMPLES;
+        let active_piece =
+            (self.position - self.piece_start).saturating_sub(self.paused_samples + pause_samples);
+        let pause = if active_piece >= samples(self.thresholds.long_piece) {
             self.thresholds.long_piece_pause
         } else {
             self.thresholds.pause
         };
         if !self.heard_speech
-            || piece < samples(self.thresholds.minimum_piece)
-            || self.silent_frames * FRAME_SAMPLES < samples(pause)
+            || active_piece < samples(self.thresholds.minimum_piece)
+            || pause_samples < samples(pause)
         {
             return None;
         }
-        let cut = self.position - self.silent_frames * FRAME_SAMPLES / 2;
+        let cut = self.position - pause_samples / 2;
         self.piece_start = cut;
+        self.previous_paused_samples = self.paused_samples + pause_samples;
+        self.paused_samples = 0;
         self.silent_frames = 0;
         self.heard_speech = false;
         Some(cut)
@@ -430,5 +463,34 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(cuts, expected, "{parts:?}");
         }
+    }
+
+    #[test]
+    fn thinking_pauses_do_not_satisfy_minimum_piece() {
+        // Saying a brief opening phrase (400 ms) and pausing 4.8 s to think
+        // must not reach the 5 s dictation floor on silence alone, nor poison
+        // the next piece with leftover silence after a real cut.
+        let brief_open = utterance(&[(400, 4_800), (1_500, 800), (1_500, 0)], -70.0);
+        let mut segmenter = PauseSegmenter::for_dictation();
+        let cuts: Vec<_> = brief_open
+            .chunks(320)
+            .filter_map(|chunk| segmenter.push(chunk))
+            .collect();
+        assert!(
+            cuts.is_empty(),
+            "long thinking silence must not trigger a cut on a short spoken piece: {cuts:?}"
+        );
+
+        // After one real 5.2 s piece cuts during a 4 s pause, the trailing half
+        // of that pause (~3.67 s) must not push a short 1.5 s continuation over
+        // the 5 s floor.
+        let post_cut = utterance(&[(5_200, 4_000), (1_500, 800), (1_000, 0)], -70.0);
+        let mut segmenter = PauseSegmenter::for_dictation();
+        let cuts: Vec<_> = post_cut
+            .chunks(320)
+            .filter_map(|chunk| segmenter.push(chunk))
+            .map(ms)
+            .collect();
+        assert_eq!(cuts, vec![5_530]);
     }
 }

@@ -135,6 +135,7 @@ impl Feature {
             Self::SidebarSearch => "Inline settings search in sidebar",
             Self::ToggleStopImmediately => "Stop immediately in Toggle mode",
             Self::MeetingExcludeDictation => "Leave dictation out of meetings",
+            Self::SinglePassDictation => "Single-pass dictation",
         }
     }
 
@@ -514,6 +515,9 @@ impl Feature {
             }
             Self::MeetingExcludeDictation => {
                 "While a meeting records, Hex leaves your microphone out of it while you dictate. The call's audio keeps recording."
+            }
+            Self::SinglePassDictation => {
+                "Transcribe each dictation in one whole pass after you stop instead of splitting at pauses. Keeps sentences whole across thinking pauses."
             }
         }
     }

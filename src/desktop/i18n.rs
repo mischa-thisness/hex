@@ -69,6 +69,7 @@ mod settings_search;
 mod shortcut_paste;
 mod shortcut_picks_mode;
 mod signature;
+mod single_pass_dictation;
 mod sound_alike_vocabulary;
 mod sound_server;
 mod speaker_diarization;
@@ -357,6 +358,7 @@ pub(super) fn all_translations() -> impl Iterator<Item = &'static (&'static str,
         .chain(speaker_names::TRANSLATIONS)
         .chain(style::TRANSLATIONS)
         .chain(signature::TRANSLATIONS)
+        .chain(single_pass_dictation::TRANSLATIONS)
         .chain(clipboard_phrase::TRANSLATIONS)
         .chain(agents::TRANSLATIONS)
         .chain(agent_card::TRANSLATIONS)
